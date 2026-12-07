@@ -162,6 +162,17 @@ func DetectEmptyColdOutDir(src, commit string) (bool, error) {
 	return ok, nil
 }
 
+// DetectStorageConfigFlag reports whether commit's bench ingest and bench
+// query take --storage-config, a [storage] file in place of their dataset root
+// flag.
+func DetectStorageConfigFlag(src, commit string) (bool, error) {
+	ok, err := grepTree(src, commit, `"storage-config"`, "cmd/stellar-rpc/internal/rpcv2/bench/*.go", ":(exclude)*_test.go")
+	if err != nil {
+		return false, fmt.Errorf("probe the bench --storage-config flag of %s in %s: %w", commit, src, err)
+	}
+	return ok, nil
+}
+
 // PackMatch is the registry generation a commit reads and the markers that
 // chose it; the zero value means no entry matched.
 type PackMatch struct {

@@ -130,7 +130,9 @@ query `events` rows, `n_items` may vary — keep the per-run array as `items_r`,
                                            //   passed through opaquely — read a key, never the
                                            //   shape. Open-loop bundles carry ingest/query/runs/
                                            //   query_duration/query_phase/workers/hot_num_ledgers/
-                                           //   ref/built_commit; closed-loop ones carry
+                                           //   ref/built_commit, and storage (each store's parent
+                                           //   directory) when the campaign set [storage];
+                                           //   closed-loop ones carry
                                            //   query_concurrency/cold_iters/hot_iters in place of
                                            //   query_duration/query_phase. Both generations exist
                                            //   among the published runs.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -117,6 +118,16 @@ location = "/packs/ds"
 chunks = [1]
 `
 
+// withStorage adds to the config src, before its first [[dataset]], a
+// [storage] table that gives each store the parent root/<store>.
+func withStorage(src, root string) string {
+	var storage strings.Builder
+	for _, key := range config.StorageKeys {
+		fmt.Fprintf(&storage, "%s = %q\n", key, filepath.Join(root, key))
+	}
+	return strings.Replace(src, "[[dataset]]", "[storage]\n"+storage.String()+"\n[[dataset]]", 1)
+}
+
 func TestPlanCmd(t *testing.T) {
 	t.Run("unreadable config exits 2 with the config error", func(t *testing.T) {
 		t.Setenv("BENCH_ROOT", t.TempDir())
@@ -154,6 +165,28 @@ func TestPlanCmd(t *testing.T) {
 		}
 		if stderr.Len() != 0 {
 			t.Errorf("stderr = %q, want empty", stderr.String())
+		}
+	})
+
+	t.Run("a [storage] config plans --storage-config, the current shape, with no clone", func(t *testing.T) {
+		benchRoot := t.TempDir()
+		t.Setenv("BENCH_ROOT", benchRoot)
+		cfg := filepath.Join(t.TempDir(), "campaign.toml")
+		if err := os.WriteFile(cfg, []byte(withStorage(planConfig, "/mnt")), 0o644); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		if got := dispatch([]string{"plan", cfg}, &stdout, &stderr); got != 0 {
+			t.Errorf("exit code = %d, want 0 (stderr: %s)", got, stderr.String())
+		}
+		if want := "  $ rm -rf /mnt/catalog/scratch/ds/1 /mnt/ledgers/scratch/ds/1 "; !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout missing %q, got:\n%s", want, stdout.String())
+		}
+		if want := "--storage-config=" + filepath.Join(benchRoot, "results"); !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout missing %q, got:\n%s", want, stdout.String())
+		}
+		if strings.Contains(stdout.String(), "--cold-out-dir") || strings.Contains(stdout.String(), "does not have") {
+			t.Errorf("stdout has the root-dir flag or a refusal, got:\n%s", stdout.String())
 		}
 	})
 }

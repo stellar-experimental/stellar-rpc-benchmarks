@@ -152,6 +152,9 @@ type Inputs struct {
 	// EmptyColdOutDir reports that the built commit's bench ingest cold refuses
 	// a non-empty --cold-out-dir (run.DetectEmptyColdOutDir).
 	EmptyColdOutDir bool
+	// StorageConfigFlag reports that the built commit's bench ingest and bench
+	// query take --storage-config (run.DetectStorageConfigFlag).
+	StorageConfigFlag bool
 	// PackGeneration is the pack format the built commit reads; empty means
 	// unknown, and then no dataset location is rewritten
 	// (run.DetectPackGeneration).
@@ -194,6 +197,16 @@ type Step struct {
 	// cloud tooling, so the plan records the intent and nothing more.
 	PublishURI string       `json:"publish_uri,omitempty"`
 	Dataset    *DatasetSpec `json:"dataset,omitempty"` // dataset steps only
+	// StorageConfig is the --storage-config file an ingest leg of a campaign
+	// with [storage] writes before its command runs.
+	StorageConfig *StorageConfig `json:"storage_config,omitempty"`
+}
+
+// StorageConfig is a --storage-config file: at Path, a [storage] table that
+// places each store of one leg's dataset.
+type StorageConfig struct {
+	Path    string            `json:"path"`
+	Storage map[string]string `json:"storage"`
 }
 
 // DatasetSpec is what the executor needs to run the .partial dance around a
@@ -238,6 +251,9 @@ type Plan struct {
 	// Profile reports that every timed leg passes --cpuprofile and --memprofile
 	// into its --out dir.
 	Profile bool `json:"profile"`
+	// Storage is the config's [storage] table, each store's parent directory;
+	// absent when every leg's dataset is one directory under BenchRoot.
+	Storage map[string]string `json:"storage,omitempty"`
 	// QueryLedgersLimit is the --ledgers-limit every ledgers query leg passes;
 	// absent when the legs pass none.
 	QueryLedgersLimit int      `json:"query_ledgers_limit,omitempty"`
@@ -277,6 +293,7 @@ func Build(cfg *config.Config, in Inputs) *Plan {
 	p.PackGeneration = in.PackGeneration
 	p.PackMarker = in.PackMarker
 	p.Profile = cfg.Profile
+	p.Storage = cfg.Storage
 	if cfg.Query && p.QueryCLI == QueryCLIDataDir {
 		p.QueryLedgersLimit = in.QueryLedgersLimit
 	}
@@ -321,7 +338,7 @@ func Build(cfg *config.Config, in Inputs) *Plan {
 				p.Steps = append(p.Steps, queryColdLeg(p, in, cfg, d, chunk, rep, qtype))
 			}
 			if rep == cfg.Runs {
-				p.Steps = append(p.Steps, coldStoreCleanup(in, cfg, d, chunk))
+				p.Steps = append(p.Steps, coldStoreCleanup(p, cfg, d, chunk))
 			}
 		})
 	}
@@ -355,10 +372,15 @@ func Build(cfg *config.Config, in Inputs) *Plan {
 	return p
 }
 
-// Check reports a config that the commit shape in cannot run. When bench
-// ingest cold refuses a non-empty --cold-out-dir (stellar-rpc#1070 on), a
-// bsb-s3 dataset can no longer backfill several chunks into its one pack root.
+// Check reports a config that the commit shape in cannot run. [storage] needs
+// a bench that takes --storage-config. When bench ingest cold refuses a
+// non-empty --cold-out-dir (stellar-rpc#1070 on), a bsb-s3 dataset can no
+// longer backfill several chunks into its one pack root.
 func Check(cfg *config.Config, in Inputs) error {
+	if cfg.Storage != nil && !in.StorageConfigFlag {
+		return fmt.Errorf("[storage] places each store with the bench's --storage-config, which ref '%s' (%s) "+
+			"does not have; benchmark a ref that has it, or remove [storage]", cfg.Ref, in.BuiltCommit)
+	}
 	if !in.EmptyColdOutDir {
 		return nil
 	}
@@ -555,7 +577,7 @@ func datasetStep(p *Plan, in Inputs, d *config.Dataset) Step {
 func ingestColdLeg(p *Plan, in Inputs, cfg *config.Config, d *config.Dataset, chunk, rep int) Step {
 	id := fmt.Sprintf("ingest-cold-%s-c%d-run%d", d.Name, chunk, rep)
 	out := filepath.Join(p.ResultsDir, id)
-	scratch := coldDir(in, d, chunk)
+	name := coldName(d, chunk)
 	step := Step{
 		ID:    id,
 		Kind:  KindLeg,
@@ -564,21 +586,22 @@ func ingestColdLeg(p *Plan, in Inputs, cfg *config.Config, d *config.Dataset, ch
 			"--source=pack", "--pack-dir="+filepath.Join(datasetRoot(in, d), "ledgers"),
 			"--start-chunk="+strconv.Itoa(chunk), "--num-chunks=1",
 			"--workers="+strconv.Itoa(cfg.Workers),
-			"--cold-out-dir="+scratch,
+			p.datasetFlag("cold-out-dir", name, id),
 		), out)},
 		OutDir: out,
 		// The cold store is wiped before each rep, so every rep is timed
 		// against bare ground. Every rep of a cell builds the same chunk, so
 		// the store the last rep leaves behind is the whole store — and that
 		// is what the cell's cold query suite reads.
-		PreClean: []string{scratch},
-		Needs:    []string{"build", "dataset-" + d.Name},
+		PreClean:      p.datasetDirs(name),
+		Needs:         []string{"build", "dataset-" + d.Name},
+		StorageConfig: p.storageConfig(name, id),
 	}
 	// With no query suite nothing reads that store afterwards, so it goes away
 	// as soon as the rep is done instead of squatting for the rest of the
 	// campaign. When there is one, the cell's cold store cleanup step frees it.
 	if !cfg.Query {
-		step.PostClean = []string{scratch}
+		step.PostClean = p.datasetDirs(name)
 	}
 	return step
 }
@@ -586,10 +609,10 @@ func ingestColdLeg(p *Plan, in Inputs, cfg *config.Config, d *config.Dataset, ch
 func ingestHotLeg(p *Plan, in Inputs, cfg *config.Config, d *config.Dataset, chunk, rep int) Step {
 	id := fmt.Sprintf("ingest-hot-%s-c%d-run%d", d.Name, chunk, rep)
 	out := filepath.Join(p.ResultsDir, id)
-	hot := hotDir(in, d, chunk)
+	name := hotName(d, chunk)
 	argv := append(p.benchArgv("ingest", "hot"),
 		"--source=pack", "--pack-dir="+filepath.Join(datasetRoot(in, d), "ledgers"),
-		"--start-chunk="+strconv.Itoa(chunk), "--hot-dir="+hot,
+		"--start-chunk="+strconv.Itoa(chunk), p.datasetFlag("hot-dir", name, id),
 		"--close-interval="+cfg.CloseInterval,
 	)
 	if cfg.HotNumLedgers > 0 {
@@ -606,30 +629,27 @@ func ingestHotLeg(p *Plan, in Inputs, cfg *config.Config, d *config.Dataset, chu
 		// last one: the hot query suite reads what that rep left behind. Every
 		// rep of a cell ingests the same chunk, so the DB the last one leaves
 		// is the whole DB.
-		PreClean: []string{hot},
-		Needs:    []string{"build", "dataset-" + d.Name},
+		PreClean:      p.datasetDirs(name),
+		Needs:         []string{"build", "dataset-" + d.Name},
+		StorageConfig: p.storageConfig(name, id),
 	}
 }
 
 func queryColdLeg(p *Plan, in Inputs, cfg *config.Config, d *config.Dataset, chunk, rep int, qtype string) Step {
 	id := fmt.Sprintf("query-cold-%s-c%d-%s-run%d", d.Name, chunk, qtype, rep)
 	out := filepath.Join(p.ResultsDir, id)
-	cold := coldDir(in, d, chunk)
+	ingest := fmt.Sprintf("ingest-cold-%s-c%d-run%d", d.Name, chunk, cfg.Runs)
 	step := Step{
 		ID:     id,
 		Kind:   KindLeg,
 		Timed:  true,
-		Argv:   [][]string{queryColdArgv(p, in, d, chunk, qtype, cold, out)},
+		Argv:   [][]string{queryColdArgv(p, in, d, chunk, qtype, ingest, out)},
 		OutDir: out,
 		// The dependency is on the *last* cold-ingest rep of this cell, not on
 		// this leg's own rep number: each rep wipes and rebuilds the cold
 		// store, so only the final rep's success guarantees a whole store to
 		// query.
-		Needs: []string{
-			"build",
-			"dataset-" + d.Name,
-			fmt.Sprintf("ingest-cold-%s-c%d-run%d", d.Name, chunk, cfg.Runs),
-		},
+		Needs: []string{"build", "dataset-" + d.Name, ingest},
 	}
 	return step
 }
@@ -639,12 +659,12 @@ func queryColdLeg(p *Plan, in Inputs, cfg *config.Config, d *config.Dataset, chu
 // to the campaign's cells. A failed leg skips it: the store stays for
 // diagnosis and for a --resume, which re-runs the failed leg against it while
 // skipping the cold ingest that built it.
-func coldStoreCleanup(in Inputs, cfg *config.Config, d *config.Dataset, chunk int) Step {
+func coldStoreCleanup(p *Plan, cfg *config.Config, d *config.Dataset, chunk int) Step {
 	step := Step{
 		ID:        fmt.Sprintf("cleanup-cold-%s-c%d", d.Name, chunk),
 		Kind:      KindCleanup,
 		Argv:      [][]string{},
-		PostClean: []string{coldDir(in, d, chunk)},
+		PostClean: p.datasetDirs(coldName(d, chunk)),
 	}
 	for rep := 1; rep <= cfg.Runs; rep++ {
 		for _, qtype := range queryTypes {
@@ -657,14 +677,16 @@ func coldStoreCleanup(in Inputs, cfg *config.Config, d *config.Dataset, chunk in
 // queryColdArgv is a cold query leg's command in the plan's query CLI shape.
 // Both shapes read the store this campaign's own cold ingest built, not the
 // cold tree banked inside the golden dataset: that one was frozen by another
-// binary, and the on-disk index format is allowed to change under it.
-func queryColdArgv(p *Plan, in Inputs, d *config.Dataset, chunk int, qtype, cold, out string) []string {
+// binary, and the on-disk index format is allowed to change under it. ingest
+// is the cold ingest leg that built that store.
+func queryColdArgv(p *Plan, in Inputs, d *config.Dataset, chunk int, qtype, ingest, out string) []string {
+	name := coldName(d, chunk)
 	var argv []string
 	if p.QueryCLI == QueryCLIDataDir {
-		argv = p.benchArgv("query", "--data-dir="+cold)
+		argv = p.benchArgv("query", p.datasetFlag("data-dir", name, ingest))
 	} else {
 		argv = p.benchArgv("query", "cold",
-			"--cold-dir="+cold, "--start-chunk="+strconv.Itoa(chunk), "--num-chunks=1")
+			p.datasetFlag("cold-dir", name, ingest), "--start-chunk="+strconv.Itoa(chunk), "--num-chunks=1")
 	}
 	argv = append(argv,
 		"--types="+qtype,
@@ -684,12 +706,13 @@ func queryColdArgv(p *Plan, in Inputs, d *config.Dataset, chunk int, qtype, cold
 func queryHotLeg(p *Plan, in Inputs, cfg *config.Config, d *config.Dataset, chunk, rep int, qtype string) Step {
 	id := fmt.Sprintf("query-hot-%s-c%d-%s-run%d", d.Name, chunk, qtype, rep)
 	out := filepath.Join(p.ResultsDir, id)
-	hot := hotDir(in, d, chunk)
+	name := hotName(d, chunk)
+	ingest := fmt.Sprintf("ingest-hot-%s-c%d-run%d", d.Name, chunk, cfg.Runs)
 	var argv []string
 	if p.QueryCLI == QueryCLIDataDir {
-		argv = p.benchArgv("query", "--data-dir="+hot)
+		argv = p.benchArgv("query", p.datasetFlag("data-dir", name, ingest))
 	} else {
-		argv = p.benchArgv("query", "hot", "--hot-dir="+hot, "--chunk="+strconv.Itoa(chunk))
+		argv = p.benchArgv("query", "hot", p.datasetFlag("hot-dir", name, ingest), "--chunk="+strconv.Itoa(chunk))
 	}
 	argv = append(argv,
 		"--types="+qtype,
@@ -714,11 +737,7 @@ func queryHotLeg(p *Plan, in Inputs, cfg *config.Config, d *config.Dataset, chun
 		// The dependency is on the *last* hot-ingest rep of this cell, not on
 		// this leg's own rep number: each rep wipes and rewrites the hot DB,
 		// so only the final rep's success guarantees a whole DB to query.
-		Needs: []string{
-			"build",
-			"dataset-" + d.Name,
-			fmt.Sprintf("ingest-hot-%s-c%d-run%d", d.Name, chunk, cfg.Runs),
-		},
+		Needs: []string{"build", "dataset-" + d.Name, ingest},
 	}
 }
 
@@ -839,14 +858,60 @@ func datasetRoot(in Inputs, d *config.Dataset) string {
 	return filepath.Join(in.BenchRoot, "golden", d.Name)
 }
 
-func hotDir(in Inputs, d *config.Dataset, chunk int) string {
-	return filepath.Join(in.BenchRoot, "hot", d.Name, strconv.Itoa(chunk))
+// hotName names a cell's hot DB, and coldName the cold store its cold ingest
+// builds and its cold query legs read: the dataset's path under BENCH_ROOT,
+// which with [storage] is its path under each store's parent.
+func hotName(dataset *config.Dataset, chunk int) string {
+	return filepath.Join("hot", dataset.Name, strconv.Itoa(chunk))
 }
 
-// coldDir is where a cell's cold ingest builds its cold store, and what the
-// cell's cold query legs read.
-func coldDir(in Inputs, d *config.Dataset, chunk int) string {
-	return filepath.Join(in.BenchRoot, "scratch", d.Name, strconv.Itoa(chunk))
+func coldName(dataset *config.Dataset, chunk int) string {
+	return filepath.Join("scratch", dataset.Name, strconv.Itoa(chunk))
+}
+
+// datasetFlag is the flag that gives a bench command the dataset name:
+// --<rootFlag>=<BENCH_ROOT>/<name>, or with [storage] --storage-config= the
+// file of ingest, the leg that writes the dataset.
+func (p *Plan) datasetFlag(rootFlag, name, ingest string) string {
+	if p.Storage == nil {
+		return "--" + rootFlag + "=" + filepath.Join(p.BenchRoot, name)
+	}
+	return "--storage-config=" + p.storageConfigPath(ingest)
+}
+
+// storageConfigPath is the --storage-config file of ingest leg ingest: beside
+// its --out dir, which the bench refuses unless empty.
+func (p *Plan) storageConfigPath(ingest string) string {
+	return filepath.Join(p.ResultsDir, ingest+".storage.toml")
+}
+
+// datasetDirs are the directories that hold the dataset name: name under
+// BENCH_ROOT, or with [storage] name under each store's parent.
+func (p *Plan) datasetDirs(name string) []string {
+	if p.Storage == nil {
+		return []string{filepath.Join(p.BenchRoot, name)}
+	}
+	var dirs []string
+	for _, key := range config.StorageKeys {
+		if dir := filepath.Join(p.Storage[key], name); !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+// storageConfig is the --storage-config file ingest leg ingest writes for the
+// dataset name: each store in name/<key> under the store's parent, and
+// data_path name under the ledgers parent. Nil without [storage].
+func (p *Plan) storageConfig(name, ingest string) *StorageConfig {
+	if p.Storage == nil {
+		return nil
+	}
+	table := map[string]string{"data_path": filepath.Join(p.Storage["ledgers"], name)}
+	for _, key := range config.StorageKeys {
+		table[key] = filepath.Join(p.Storage[key], name, key)
+	}
+	return &StorageConfig{Path: p.storageConfigPath(ingest), Storage: table}
 }
 
 // derefLedgers is the fixture ledger count; config validation guarantees
@@ -879,6 +944,9 @@ func (p *Plan) Print(w io.Writer) {
 		if len(s.PreClean) > 0 {
 			// One line for the whole list, as the executor's single rm -rf.
 			fmt.Fprintf(w, "  $ rm -rf %s\n", strings.Join(s.PreClean, " "))
+		}
+		if s.StorageConfig != nil {
+			fmt.Fprintf(w, "  $ write %s\n", s.StorageConfig.Path)
 		}
 		// A dataset step's .partial dance belongs to the executor, not to argv,
 		// so the argv lines alone would hide the destructive half of what a

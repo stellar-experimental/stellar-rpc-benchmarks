@@ -1,6 +1,7 @@
 package config
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,6 +52,21 @@ chunks = [7]
 func withTop(extra string) string {
 	return minimalTop + extra + "\n" + minimalDataset
 }
+
+// storageTable is a whole [storage] table: the production EBS layout, four
+// volumes for nine stores.
+const storageTable = `
+[storage]
+catalog = "/mnt/small"
+hot_wal = "/mnt/small"
+hot = "/mnt/hot"
+ledgers = "/mnt/query"
+events = "/mnt/query"
+events_index = "/mnt/query"
+txhash_index = "/mnt/query"
+txhashes = "/mnt/bin"
+scratch = "/mnt/bin"
+`
 
 func TestLoadFullConfig(t *testing.T) {
 	cfg := load(t, `
@@ -180,6 +196,21 @@ func TestLoadMinimalConfigAppliesDefaults(t *testing.T) {
 	}
 	if cfg.PublishURI != "" {
 		t.Errorf("publish_uri = %q, want empty", cfg.PublishURI)
+	}
+	if cfg.Storage != nil {
+		t.Errorf("storage = %v, want nil", cfg.Storage)
+	}
+}
+
+func TestLoadStorage(t *testing.T) {
+	cfg := load(t, withTop(storageTable))
+	want := map[string]string{
+		"catalog": "/mnt/small", "hot_wal": "/mnt/small", "hot": "/mnt/hot",
+		"ledgers": "/mnt/query", "events": "/mnt/query", "events_index": "/mnt/query", "txhash_index": "/mnt/query",
+		"txhashes": "/mnt/bin", "scratch": "/mnt/bin",
+	}
+	if !maps.Equal(cfg.Storage, want) {
+		t.Errorf("storage = %v, want %v", cfg.Storage, want)
 	}
 }
 
@@ -395,6 +426,26 @@ func TestLoadRejects(t *testing.T) {
 			name: "bad publish_uri scheme",
 			src:  withTop(`publish_uri = "https://bucket/bench"`),
 			want: []string{"publish_uri must be a gs:// or s3:// URI", "https://bucket/bench"},
+		},
+		{
+			name: "storage without one store",
+			src:  withTop(strings.Replace(storageTable, "hot_wal = \"/mnt/small\"\n", "", 1)),
+			want: []string{"[storage] must set every one of catalog, ledgers,", "(missing hot_wal)"},
+		},
+		{
+			name: "empty storage table",
+			src:  withTop("[storage]"),
+			want: []string{"missing catalog, ledgers, events, events_index, txhashes, txhash_index, hot, hot_wal, scratch"},
+		},
+		{
+			name: "relative storage parent",
+			src:  withTop(strings.Replace(storageTable, `hot = "/mnt/hot"`, `hot = "mnt/hot"`, 1)),
+			want: []string{"storage.hot must be an absolute path", "mnt/hot"},
+		},
+		{
+			name: "storage data_path, which the runner sets per leg",
+			src:  withTop(storageTable + `data_path = "/mnt/query"`),
+			want: []string{"unknown key: storage.data_path"},
 		},
 		{
 			name: "no datasets",

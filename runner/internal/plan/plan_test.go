@@ -996,6 +996,130 @@ func TestDataDirQueryLegs(t *testing.T) {
 	}
 }
 
+// storageCampaign is every suite over one chunk, two reps, with [storage] in
+// the production EBS layout: nine stores on four volumes.
+const storageCampaign = `
+name = "ebs"
+ingest = "both"
+query = true
+runs = 2
+
+[storage]
+catalog = "/mnt/small"
+hot_wal = "/mnt/small"
+hot = "/mnt/hot"
+ledgers = "/mnt/query"
+events = "/mnt/query"
+events_index = "/mnt/query"
+txhash_index = "/mnt/query"
+txhashes = "/mnt/bin"
+scratch = "/mnt/bin"
+
+[[dataset]]
+name = "ds"
+kind = "packs-local"
+location = "/packs/ds"
+chunks = [7]
+`
+
+// TestStorageArgv checks that [storage] changes a leg's argv only by its
+// dataset flag: --storage-config names the file of the ingest leg that writes
+// the dataset, which for a query leg is the cell's last rep.
+func TestStorageArgv(t *testing.T) {
+	cfg := load(t, storageCampaign)
+	withStorage := Build(cfg, singleBinaryInputs())
+	cfg.Storage = nil
+	plain := Build(cfg, singleBinaryInputs())
+	results := "/bench/results/ebs-deadbeef-20260101T000000Z/"
+	for _, tc := range []struct {
+		id, flag, ingest string
+	}{
+		{"ingest-cold-ds-c7-run1", "--cold-out-dir=/bench/scratch/ds/7", "ingest-cold-ds-c7-run1"},
+		{"ingest-hot-ds-c7-run1", "--hot-dir=/bench/hot/ds/7", "ingest-hot-ds-c7-run1"},
+		{"query-cold-ds-c7-txhash-run1", "--data-dir=/bench/scratch/ds/7", "ingest-cold-ds-c7-run2"},
+		{"query-hot-ds-c7-events-run2", "--data-dir=/bench/hot/ds/7", "ingest-hot-ds-c7-run2"},
+	} {
+		want := slices.Clone(stepByID(t, plain, tc.id).Argv[0])
+		flagAt := slices.Index(want, tc.flag)
+		if flagAt < 0 {
+			t.Fatalf("%s argv without [storage] = %v, want it to contain %s", tc.id, want, tc.flag)
+		}
+		want[flagAt] = "--storage-config=" + results + tc.ingest + ".storage.toml"
+		if got := stepByID(t, withStorage, tc.id).Argv[0]; !slices.Equal(got, want) {
+			t.Errorf("%s argv = %v, want %v", tc.id, got, want)
+		}
+	}
+}
+
+// TestStorageDataset checks where [storage] puts a leg's dataset: each store
+// in its own directory, named as the dataset is under BENCH_ROOT, under its
+// parent, with every wipe of the dataset covering each volume, and the file
+// that says so written by the ingest leg alone.
+func TestStorageDataset(t *testing.T) {
+	cfg := load(t, storageCampaign)
+	withStorage := Build(cfg, singleBinaryInputs())
+	cold := []string{"/mnt/small/scratch/ds/7", "/mnt/query/scratch/ds/7", "/mnt/bin/scratch/ds/7", "/mnt/hot/scratch/ds/7"}
+	hot := []string{"/mnt/small/hot/ds/7", "/mnt/query/hot/ds/7", "/mnt/bin/hot/ds/7", "/mnt/hot/hot/ds/7"}
+	cfg.Query = false
+	ingestOnly := Build(cfg, singleBinaryInputs())
+	for _, tc := range []struct {
+		plan      *Plan
+		id        string
+		pre, post []string
+	}{
+		{withStorage, "ingest-cold-ds-c7-run1", cold, nil},
+		{withStorage, "ingest-hot-ds-c7-run2", hot, nil},
+		{withStorage, "cleanup-cold-ds-c7", nil, cold},
+		{ingestOnly, "ingest-cold-ds-c7-run1", cold, cold},
+	} {
+		step := stepByID(t, tc.plan, tc.id)
+		if !slices.Equal(step.PreClean, tc.pre) || !slices.Equal(step.PostClean, tc.post) {
+			t.Errorf("%s pre_clean = %v, post_clean = %v; want %v, %v", tc.id, step.PreClean, step.PostClean, tc.pre, tc.post)
+		}
+	}
+
+	path := "/bench/results/ebs-deadbeef-20260101T000000Z/ingest-hot-ds-c7-run1.storage.toml"
+	want := &StorageConfig{Path: path, Storage: map[string]string{
+		"data_path":    "/mnt/query/hot/ds/7",
+		"catalog":      "/mnt/small/hot/ds/7/catalog",
+		"hot_wal":      "/mnt/small/hot/ds/7/hot_wal",
+		"hot":          "/mnt/hot/hot/ds/7/hot",
+		"ledgers":      "/mnt/query/hot/ds/7/ledgers",
+		"events":       "/mnt/query/hot/ds/7/events",
+		"events_index": "/mnt/query/hot/ds/7/events_index",
+		"txhash_index": "/mnt/query/hot/ds/7/txhash_index",
+		"txhashes":     "/mnt/bin/hot/ds/7/txhashes",
+		"scratch":      "/mnt/bin/hot/ds/7/scratch",
+	}}
+	if got := stepByID(t, withStorage, "ingest-hot-ds-c7-run1").StorageConfig; !reflect.DeepEqual(got, want) {
+		t.Errorf("ingest-hot-ds-c7-run1 storage config = %+v, want %+v", got, want)
+	}
+	if got := stepByID(t, withStorage, "query-hot-ds-c7-events-run1").StorageConfig; got != nil {
+		t.Errorf("query leg storage config = %+v, want none: it reads its ingest leg's", got)
+	}
+
+	var out bytes.Buffer
+	withStorage.Print(&out)
+	if want := "== ingest-hot-ds-c7-run1\n  $ rm -rf " + strings.Join(hot, " ") + "\n  $ write " + path + "\n"; !strings.Contains(out.String(), want) {
+		t.Errorf("Print output missing %q, got:\n%s", want, out.String())
+	}
+}
+
+// TestCheckRefusesStorageWithoutTheFlag checks that [storage] is refused,
+// naming the ref, at a commit whose bench has no --storage-config.
+func TestCheckRefusesStorageWithoutTheFlag(t *testing.T) {
+	cfg := load(t, storageCampaign)
+	in := singleBinaryInputs()
+	err := Check(cfg, in)
+	if want := "which ref 'feature/full-history' (deadbeefcafebabefeedface1234567890abcdef) does not have"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Check([storage], no --storage-config) = %v, want an error containing %q", err, want)
+	}
+	in.StorageConfigFlag = true
+	if err := Check(cfg, in); err != nil {
+		t.Errorf("Check([storage], --storage-config) = %v, want nil", err)
+	}
+}
+
 // TestCheckRefusesMultiChunkBSB checks that a bsb-s3 dataset with several
 // chunks is refused exactly where bench ingest cold needs an empty
 // --cold-out-dir per run, with or without query legs.

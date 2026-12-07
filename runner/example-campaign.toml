@@ -81,6 +81,24 @@ query = false
 # `campaign publish <bundle> <dest-root>`.
 #publish_uri = "gs://rpc-full-history/results"
 
+# Lay each leg's dataset out across several volumes, the way a production RPC
+# v2 node places its stores: one key per store, all nine required, each an
+# absolute parent directory (normally a volume mount point). An ingest leg's
+# store <key> goes in <parent>/<scratch|hot>/<dataset>/<chunk>/<key>, and the
+# bench commands get --storage-config in place of their dataset directory
+# flag, which the ref must have. Default: no [storage], every dataset under
+# $BENCH_ROOT. Below, the production EBS layout.
+#[storage]
+#catalog = "/mnt/small"
+#hot_wal = "/mnt/small"
+#hot = "/mnt/hot"
+#ledgers = "/mnt/query"
+#events = "/mnt/query"
+#events_index = "/mnt/query"
+#txhash_index = "/mnt/query"
+#txhashes = "/mnt/bin"
+#scratch = "/mnt/bin"
+
 # Datasets to benchmark: one [[dataset]] table each, with a unique name and the
 # chunk IDs this campaign runs. Every kind converges on a local cold pack root
 # (the directory holding ledgers/, events/, txhash/) that the legs then read;

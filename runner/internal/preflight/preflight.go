@@ -42,9 +42,10 @@ type Deps struct {
 	LookPath func(file string) (string, error) // default exec.LookPath
 	// ListRoot lists an object-storage root to prove the current credentials
 	// can reach it. An empty root is success; auth/network errors are not.
-	ListRoot   func(uri string) error           // default ListRoot
-	Mountpoint func(dir string) error           // default: exec `mountpoint -q <dir>`
-	DiskFree   func(dir string) (uint64, error) // free bytes; default syscall.Statfs
+	ListRoot   func(uri string) error                 // default ListRoot
+	Mountpoint func(dir string) error                 // default: exec `mountpoint -q <dir>`
+	DiskFree   func(dir string) (uint64, error)       // free bytes; default syscall.Statfs
+	Stat       func(name string) (os.FileInfo, error) // default os.Stat
 	// ListPrefix lists an object-storage prefix; default publish.List of the
 	// prefix with a trailing slash.
 	ListPrefix func(uri string) (publish.State, error)
@@ -161,6 +162,24 @@ func Run(cfg *config.Config, benchRoot, binPath string, d Deps) Result {
 		}
 	}
 
+	// The bench creates a [storage] parent it does not find on whatever volume
+	// holds that path, and the campaign then measures that volume instead.
+	checked := map[string]bool{}
+	for _, key := range config.StorageKeys {
+		parent, ok := cfg.Storage[key]
+		if !ok || checked[parent] {
+			continue
+		}
+		checked[parent] = true
+		if info, err := d.Stat(parent); err != nil || !info.IsDir() {
+			res.failf("storage.%s parent %s is not a directory — mount its volume there, or fix the path", key, parent)
+			continue
+		}
+		if _, err := d.LookPath("mountpoint"); err == nil && d.Mountpoint(parent) != nil {
+			res.warnf("storage.%s parent %s is not a mount point — its stores land on the volume that holds it", key, parent)
+		}
+	}
+
 	free, err := d.DiskFree(benchRoot)
 	switch {
 	case err != nil:
@@ -184,6 +203,9 @@ func withDefaults(d Deps) Deps {
 	}
 	if d.DiskFree == nil {
 		d.DiskFree = diskFree
+	}
+	if d.Stat == nil {
+		d.Stat = os.Stat
 	}
 	if d.ListPrefix == nil {
 		d.ListPrefix = func(uri string) (publish.State, error) {
