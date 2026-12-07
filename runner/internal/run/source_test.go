@@ -375,6 +375,40 @@ func TestDetectEmptyColdOutDir(t *testing.T) {
 	}
 }
 
+// TestDetectStorageConfigFlag checks the probe for the bench's --storage-config,
+// which the flag's name in a test file, in a file that is not Go, or in another
+// package does not satisfy.
+func TestDetectStorageConfigFlag(t *testing.T) {
+	repo, _ := originRepo(t)
+	bench := "cmd/stellar-rpc/internal/rpcv2/bench"
+	mustMkdir(t, filepath.Join(repo, bench))
+	mustMkdir(t, filepath.Join(repo, "cmd/stellar-rpc/internal/rpcv2/config"))
+	before := commit(t, repo, bench+"/cold.go", "package bench\n\nconst rootFlag = \"cold-out-dir\"\n")
+	testOnly := commit(t, repo, bench+"/dataset_test.go", "package bench\n\nconst flag = \"storage-config\"\n")
+	readme := commit(t, repo, bench+"/README.md", "Pass \"storage-config\" to place each store.\n")
+	otherPackage := commit(t, repo, "cmd/stellar-rpc/internal/rpcv2/config/flags.go", "package config\n\nconst flag = \"storage-config\"\n")
+	after := commit(t, repo, bench+"/dataset.go", "package bench\n\nconst storageConfigFlag = \"storage-config\"\n")
+	for _, tc := range []struct {
+		name   string
+		commit string
+		want   bool
+	}{
+		{"before the flag", before, false},
+		{"the flag in a test file only", testOnly, false},
+		{"the flag's name in the README", readme, false},
+		{"the flag's name in another package", otherPackage, false},
+		{"the flag", after, true},
+	} {
+		got, err := DetectStorageConfigFlag(repo, tc.commit)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: DetectStorageConfigFlag = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestDetectPackGeneration checks that the default registry picks the newest
 // generation whose markers match, on commits shaped like stellar-rpc before
 // #1128, after it, mid-way through the index rewrite, and after it.

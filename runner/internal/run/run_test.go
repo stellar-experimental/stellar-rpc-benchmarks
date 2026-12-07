@@ -6,11 +6,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/BurntSushi/toml"
 
 	"github.com/stellar/stellar-rpc-benchmarks/runner/internal/plan"
 )
@@ -378,6 +381,48 @@ func TestLegHostSamples(t *testing.T) {
 			assertGone(t, filepath.Join(out, hostSamplesName))
 		}
 	}
+}
+
+// TestLegWritesItsStorageConfig checks that a leg's --storage-config file is
+// there when its command runs and holds the [storage] table alone.
+func TestLegWritesItsStorageConfig(t *testing.T) {
+	res := filepath.Join(t.TempDir(), "res")
+	mustMkdir(t, res)
+	out := filepath.Join(res, "ingest-hot-ds-c7-run1")
+	leg := shLeg("ingest-hot-ds-c7-run1", out, `cp "$2" "$1/seen.toml"`, out+".storage.toml")
+	leg.StorageConfig = &plan.StorageConfig{Path: out + ".storage.toml", Storage: map[string]string{
+		"data_path": "/mnt/query/hot/ds/7",
+		"hot":       "/mnt/hot/hot/ds/7/hot",
+	}}
+	got := walk(t, &plan.Plan{Steps: []plan.Step{leg}}, Options{})
+	got.assertStatuses(t, StatusOK)
+	got.assertLogHas(t, "  $ write "+leg.StorageConfig.Path+"\n")
+	var file map[string]map[string]string
+	if _, err := toml.DecodeFile(filepath.Join(out, "seen.toml"), &file); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]map[string]string{"storage": leg.StorageConfig.Storage}; !reflect.DeepEqual(file, want) {
+		t.Errorf("storage config file = %v, want %v", file, want)
+	}
+}
+
+// TestCleanupRemovesEveryDir checks that a cleanup step logs its directories
+// as the one rm -rf the plan prints, and that a directory it cannot remove
+// leaves a warning and the others removed.
+func TestCleanupRemovesEveryDir(t *testing.T) {
+	tmp := t.TempDir()
+	first, last := filepath.Join(tmp, "first"), filepath.Join(tmp, "last")
+	mustWrite(t, filepath.Join(first, "store"), "x")
+	mustWrite(t, filepath.Join(last, "store"), "x")
+	mustWrite(t, filepath.Join(tmp, "file"), "x")
+	stuck := filepath.Join(tmp, "file", "store")
+	cleanup := plan.Step{ID: "cleanup-cold-ds-c7", Kind: plan.KindCleanup, Argv: [][]string{}, PostClean: []string{first, stuck, last}}
+	got := walk(t, &plan.Plan{Steps: []plan.Step{cleanup}}, Options{})
+	got.assertStatuses(t, StatusOK)
+	got.assertLogHas(t, "  $ rm -rf "+first+" "+stuck+" "+last+"\n")
+	got.assertLogHas(t, "warning: cleanup-cold-ds-c7: rm -rf "+stuck)
+	assertGone(t, first)
+	assertGone(t, last)
 }
 
 func TestExecuteKeepGoing(t *testing.T) {

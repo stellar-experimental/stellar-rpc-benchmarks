@@ -138,10 +138,10 @@ func dryRun(cfg *config.Config, ql queryLoad, cfgPath, benchRoot, src, resumeDir
 
 // probeShape fills in's commit shape for the commands that only print a plan:
 // run.DetectBenchCLI, run.DetectBuildTarget, run.DetectRPCV2BuildFlag,
-// run.DetectEmptyColdOutDir, run.DetectPackGeneration, and run.DetectQueryCLI
-// for a query campaign. A failed probe, a missing query
-// bench, or a config the shape cannot run is a note, and the plan falls back
-// to the default shape.
+// run.DetectEmptyColdOutDir, run.DetectPackGeneration, run.DetectQueryCLI for
+// a query campaign, and run.DetectStorageConfigFlag for a campaign with
+// [storage]. A failed probe, a missing query bench, or a config the shape
+// cannot run is a note, and the plan falls back to the default shape.
 func probeShape(cfg *config.Config, src, commit string, in *plan.Inputs, stdout io.Writer) {
 	cli, err := run.DetectBenchCLI(src, commit)
 	if err != nil {
@@ -180,6 +180,15 @@ func probeShape(cfg *config.Config, src, commit string, in *plan.Inputs, stdout 
 			in.QueryCLI = shape
 		}
 	}
+	if cfg.Storage != nil {
+		// A probe that fails says nothing about the flag, so Check stays quiet
+		// rather than claiming the ref lacks it.
+		ok, err := run.DetectStorageConfigFlag(src, commit)
+		if err != nil {
+			run.Notef(stdout, "%s", err)
+		}
+		in.StorageConfigFlag = ok || err != nil
+	}
 	if err := plan.Check(cfg, *in); err != nil {
 		run.Notef(stdout, "%s", err)
 	}
@@ -191,6 +200,7 @@ func probeShape(cfg *config.Config, src, commit string, in *plan.Inputs, stdout 
 func assumeCurrentShape(cfg *config.Config, in *plan.Inputs) string {
 	in.BenchCLI, in.QueryCLI = plan.BenchCLIRoot, plan.QueryCLIDataDir
 	in.BuildTarget, in.StaticLibs, in.RPCV2BuildFlag, in.EmptyColdOutDir = plan.BuildStellarRPC, true, true, true
+	in.StorageConfigFlag = true
 	newest := packgen.Default()[0]
 	in.PackGeneration, in.PackMarker = plan.PackGeneration(newest.Name), "assumed: the newest registry entry"
 	assumed := fmt.Sprintf("assuming the current shapes: the %s CLI (%s), the %s query CLI, make %s "+
@@ -296,6 +306,13 @@ func realRun(cfg *config.Config, ql queryLoad, cfgPath, benchRoot, src, resumeDi
 		queryCLI = shape
 		run.Notef(out, "query CLI: %s", queryCLI)
 	}
+	var storageConfigFlag bool
+	if cfg.Storage != nil {
+		if storageConfigFlag, err = run.DetectStorageConfigFlag(src, builtCommit); err != nil {
+			fmt.Fprintf(stderr, "error: %s\n", err)
+			return 1
+		}
+	}
 
 	if !noPreflight {
 		// Everything this campaign needs and does not have, named now rather
@@ -343,6 +360,7 @@ func realRun(cfg *config.Config, ql queryLoad, cfgPath, benchRoot, src, resumeDi
 		StaticLibs:        staticLibs,
 		RPCV2BuildFlag:    rpcv2BuildFlag,
 		EmptyColdOutDir:   emptyColdOutDir,
+		StorageConfigFlag: storageConfigFlag,
 		PackGeneration:    pack.Generation,
 		PackMarker:        pack.Marker,
 	}

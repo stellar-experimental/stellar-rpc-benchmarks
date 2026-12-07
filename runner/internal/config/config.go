@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +50,10 @@ const (
 // frozen.
 const minFixtureLedgers = 10000
 
+// StorageKeys are the [storage] keys: the stores of a stellar-rpc dataset, as
+// the daemon's own [storage] table names them.
+var StorageKeys = []string{"catalog", "ledgers", "events", "events_index", "txhashes", "txhash_index", "hot", "hot_wal", "scratch"}
+
 // Config is a whole campaign config file.
 type Config struct {
 	Name          string `toml:"name"`
@@ -75,6 +80,11 @@ type Config struct {
 	GoMemLimit string    `toml:"gomemlimit"` // auto (GOMEMLIMIT = 80% of MemTotal on bench processes) | off
 	PublishURI string    `toml:"publish_uri"`
 	Datasets   []Dataset `toml:"dataset"`
+	// Storage is the [storage] table: each StorageKeys store's parent
+	// directory, normally a volume mount point, under which every ingest leg
+	// gets its own directory for that store. Nil without the table, when every
+	// leg's dataset is one directory under BENCH_ROOT.
+	Storage map[string]string `toml:"storage"`
 }
 
 // Dataset is one [[dataset]] table: a named pack tree and the chunks of it
@@ -119,11 +129,7 @@ func Load(path string) (*Config, error) {
 		for i, k := range undecoded {
 			keys[i] = k.String()
 		}
-		plural := ""
-		if len(keys) > 1 {
-			plural = "s"
-		}
-		return nil, fmt.Errorf("config: unknown key%s: %s", plural, strings.Join(keys, ", "))
+		return nil, unknownKeys(keys)
 	}
 	// A bool cannot express "unset", so ask the metadata whether the
 	// operator actually chose.
@@ -134,6 +140,14 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+func unknownKeys(keys []string) error {
+	plural := ""
+	if len(keys) > 1 {
+		plural = "s"
+	}
+	return fmt.Errorf("config: unknown key%s: %s", plural, strings.Join(keys, ", "))
 }
 
 func (c *Config) validate() error {
@@ -192,6 +206,9 @@ func (c *Config) validate() error {
 	if c.PublishURI != "" && !strings.HasPrefix(c.PublishURI, "gs://") && !strings.HasPrefix(c.PublishURI, "s3://") {
 		return fmt.Errorf("config: publish_uri must be a gs:// or s3:// URI (got '%s')", c.PublishURI)
 	}
+	if err := validateStorage(c.Storage); err != nil {
+		return err
+	}
 	if len(c.Datasets) == 0 {
 		return errors.New("config: at least one [[dataset]] is required")
 	}
@@ -244,6 +261,41 @@ func validateQueryDuration(s string) error {
 	d, err := time.ParseDuration(s)
 	if err != nil || d <= 0 {
 		return fmt.Errorf("config: query_duration must be a positive Go duration (got '%s')", s)
+	}
+	return nil
+}
+
+// validateStorage checks a [storage] table: every StorageKeys key and no other,
+// each an absolute path. Load's unknown-key check cannot see keys decoded into
+// a map, so this checks them.
+func validateStorage(storage map[string]string) error {
+	if storage == nil {
+		return nil
+	}
+	var unknown []string
+	for key := range storage {
+		if !slices.Contains(StorageKeys, key) {
+			unknown = append(unknown, "storage."+key)
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return unknownKeys(unknown)
+	}
+	var missing []string
+	for _, key := range StorageKeys {
+		if _, ok := storage[key]; !ok {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("config: [storage] must set every one of %s (missing %s)",
+			strings.Join(StorageKeys, ", "), strings.Join(missing, ", "))
+	}
+	for _, key := range StorageKeys {
+		if !filepath.IsAbs(storage[key]) {
+			return fmt.Errorf("config: storage.%s must be an absolute path (got '%s')", key, storage[key])
+		}
 	}
 	return nil
 }

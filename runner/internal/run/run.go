@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BurntSushi/toml"
+
 	"github.com/stellar/stellar-rpc-benchmarks/runner/internal/hoststat"
 	"github.com/stellar/stellar-rpc-benchmarks/runner/internal/plan"
 )
@@ -209,10 +211,8 @@ func executeStep(p *plan.Plan, s plan.Step, opts Options) StepResult {
 // runCleanup removes a cleanup step's directories. Like a leg's post-clean, a
 // failure to remove them is a warning, not a failed step.
 func runCleanup(s plan.Step, opts Options) StepResult {
-	for _, dir := range s.PostClean {
-		if err := removeAll(opts.Output, dir); err != nil {
-			Notef(opts.Output, "warning: %s: %v", s.ID, err)
-		}
+	if err := removeAll(opts.Output, s.PostClean...); err != nil {
+		Notef(opts.Output, "warning: %s: %v", s.ID, err)
 	}
 	return StepResult{ID: s.ID, Status: StatusOK}
 }
@@ -243,8 +243,11 @@ func runLeg(s plan.Step, opts Options) StepResult {
 			}
 		}
 	}
-	for _, dir := range s.PreClean {
-		if err := removeAll(opts.Output, dir); err != nil {
+	if err := removeAll(opts.Output, s.PreClean...); err != nil {
+		return failure(s, err)
+	}
+	if s.StorageConfig != nil {
+		if err := writeStorageConfig(opts.Output, s.StorageConfig); err != nil {
 			return failure(s, err)
 		}
 	}
@@ -273,10 +276,8 @@ func runLeg(s plan.Step, opts Options) StepResult {
 	}
 	// Post-cleaning only on success keeps a failed leg's scratch around for
 	// diagnosis. A failure to clean is not a failure of the measurement.
-	for _, dir := range s.PostClean {
-		if err := removeAll(opts.Output, dir); err != nil {
-			Notef(opts.Output, "warning: %s: %v", s.ID, err)
-		}
+	if err := removeAll(opts.Output, s.PostClean...); err != nil {
+		Notef(opts.Output, "warning: %s: %v", s.ID, err)
 	}
 	return StepResult{ID: s.ID, Status: StatusOK}
 }
@@ -396,13 +397,32 @@ func runCommand(argv []string, planEnv, env map[string]string, out io.Writer) er
 	return cmd.Run()
 }
 
-// removeAll wipes directories, logging them as the single rm -rf bash ran.
+// removeAll wipes directories, logging them as the single rm -rf bash ran. Like
+// rm -rf, it tries every directory and reports every failure.
 func removeAll(out io.Writer, dirs ...string) error {
+	if len(dirs) == 0 {
+		return nil
+	}
 	fmt.Fprintf(out, "  $ rm -rf %s\n", strings.Join(dirs, " "))
+	var errs []error
 	for _, dir := range dirs {
 		if err := os.RemoveAll(dir); err != nil {
-			return fmt.Errorf("rm -rf %s: %w", dir, err)
+			errs = append(errs, fmt.Errorf("rm -rf %s: %w", dir, err))
 		}
+	}
+	return errors.Join(errs...)
+}
+
+// writeStorageConfig writes a leg's --storage-config file, logging it as the
+// plan prints it.
+func writeStorageConfig(out io.Writer, storageConfig *plan.StorageConfig) error {
+	fmt.Fprintf(out, "  $ write %s\n", storageConfig.Path)
+	body, err := toml.Marshal(map[string]map[string]string{"storage": storageConfig.Storage})
+	if err != nil {
+		return fmt.Errorf("encode %s: %w", storageConfig.Path, err)
+	}
+	if err := os.WriteFile(storageConfig.Path, body, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", storageConfig.Path, err)
 	}
 	return nil
 }

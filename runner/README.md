@@ -85,7 +85,8 @@ Answer, in seconds, whether this machine has what this config needs: `git` and `
 the Go and Rust toolchains when a build is going to happen, `gcloud` for `packs-gs`
 datasets and `gs://` publishing, `aws` for `packs-s3` datasets and `s3://` publishing, a
 listable `publish_uri` with today's credentials, the NVMe mount when `BENCH_ROOT` is left
-at its default, and free disk. Failures name both the missing thing and the config key that wants it.
+at its default, each `[storage]` parent (it must exist; one that is not a mount point is a
+warning), and free disk. Failures name both the missing thing and the config key that wants it.
 On a query campaign it also resolves the whole load model — the phase and every dataset's
 profile — so an unpaceable config fails here rather than at the first query leg.
 `campaign run` does this automatically unless `--no-preflight` is passed.
@@ -132,6 +133,7 @@ ignored: a misspelled key fails in the first second of the campaign, naming itse
 | `profile` | bool | `true` | Pass `--cpuprofile=<leg dir>/cpu.pprof --memprofile=<leg dir>/mem.pprof` to every timed leg. An ingest leg writes one `cpu.pprof` over the whole run; a query leg writes one `cpu.<type>.<rps>rps.pprof` per rate, over its measured iterations. `mem.pprof` is written when the run ends, with or without an error; read it with `go tool pprof -alloc_space`. Every bench generation the runner supports has both flags. `false` gives the argv of a runner without this key. `plan.json` records the effective value as `profile`. |
 | `gomemlimit` | string | `"auto"` | `"auto"` \| `"off"`. `"auto"` sets `GOMEMLIMIT` to 80% of `MemTotal` (`/proc/meminfo`), rounded down to MiB, on every command that runs the binary under test (49.4 GiB on a 61.8 GiB c6id.8xlarge); the other 20% is headroom for RocksDB and zstd memory, which `GOMEMLIMIT` does not cover. Without `/proc/meminfo` (macOS), `"auto"` logs one line and sets nothing. `"off"` sets nothing. argv does not change. `metadata.json` records the resolved limit as `campaign.gomemlimit` (`bytes`, `source` `auto`\|`off`, `mem_total_bytes`). |
 | `publish_uri` | string | `""` | Object-storage root to publish the finished bundle to; must be `gs://` or `s3://`. Empty = no publish. The bundle lands at `<publish_uri>/<run_id>/`. |
+| `[storage]` | table | absent | Lays each leg's dataset out across several volumes, the way a production RPC v2 node places its stores. Its keys are the daemon's `[storage]` stores, all nine required: `catalog`, `ledgers`, `events`, `events_index`, `txhashes`, `txhash_index`, `hot`, `hot_wal`, `scratch`. Each value is an absolute parent directory, normally a volume mount point. An ingest leg's store `<key>` goes in `<parent>/<dir>/<key>`, where `<dir>` is the leg's dataset directory under `$BENCH_ROOT` (`scratch/<dataset>/<chunk>` for cold, `hot/<dataset>/<chunk>` for hot), and every wipe of the dataset removes `<parent>/<dir>` on each volume. Before the leg runs, the runner writes `<leg id>.storage.toml` beside its `--out` dir: that `[storage]` table, with `data_path = <ledgers parent>/<dir>`. The leg passes `--storage-config=<file>` in place of `--cold-out-dir` or `--hot-dir`, and the query legs over its dataset pass the same file in place of `--data-dir`. A ref whose bench has no `--storage-config` fails before the build. `plan.json` and `metadata.json` record the table as `storage` and `campaign.storage`. |
 | `[[dataset]]` | table array | — (at least one) | See below. |
 
 Each `[[dataset]]` table:
@@ -470,6 +472,9 @@ $BENCH_ROOT/
 └── results/   campaign bundles: <name>-<sha>-<stamp>/
 ```
 
+With [`[storage]`](#config-reference-toml), the cold stores and hot DBs are under the
+`[storage]` parents instead, at the same `scratch/` and `hot/` paths.
+
 The finished bundle is also tarred to `/tmp/bench-results-<name>-<sha>-<stamp>.tgz` (EBS
 root, survives an instance stop) and, when `publish_uri` is set, uploaded to
 `<publish_uri>/<name>-<sha>-<stamp>/`.
@@ -563,6 +568,9 @@ contract:
 │   ├── run.json                             # ← written by stellar-rpc bench subcommands (invocation.json before #1066)
 │   ├── leg.json                             # ← written by the campaign CLI (THIS repo)
 │   └── host.csv                             # ← written by the campaign CLI (THIS repo), Linux only
+├── ingest-{cold,hot}-<dataset>-c<chunk>-run<R>.storage.toml
+│                                            # ← written by the campaign CLI (THIS repo), [storage] only:
+│                                            #   the leg's --storage-config
 └── query-{cold,hot}-<dataset>-c<chunk>-<type>-run<R>/
     └── …same shape…                         #   one dir per endpoint type: ledgers,
                                              #   txpage, txhash, events
@@ -572,7 +580,7 @@ Who owns what:
 
 - **`metadata.json`** (bundle root, `schema_version` 1) — written by the campaign CLI
   here. Run identity (`run_id`, `started_at`), the campaign config knobs (incl.
-  `close_interval`), the session's resolved Go memory limit (`campaign.gomemlimit`), the dataset list, structured `hardware`, and `hostname`. It is written
+  `close_interval`, and `[storage]` as `campaign.storage`), the session's resolved Go memory limit (`campaign.gomemlimit`), the dataset list, structured `hardware`, and `hostname`. It is written
   as soon as the bundle directory exists — without `finished_at`, which only the
   end-of-campaign rewrite adds — so a campaign that is killed still leaves a parseable
   bundle. It also carries `status`: `running` up front, rewritten to `finished` or

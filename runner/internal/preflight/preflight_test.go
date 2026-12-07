@@ -3,6 +3,7 @@ package preflight
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -305,6 +306,51 @@ func TestMountCheck(t *testing.T) {
 		}
 		if len(res.Failures) != 0 {
 			t.Errorf("failures = %q, want none", res.Failures)
+		}
+	})
+}
+
+// TestStorageParentChecks checks that a [storage] parent must exist and that
+// one which is not a mount point is a warning, each parent checked once.
+func TestStorageParentChecks(t *testing.T) {
+	volume := t.TempDir()
+	withHotParent := func(hot string) func(*config.Config) {
+		return func(cfg *config.Config) {
+			cfg.Storage = map[string]string{}
+			for _, key := range config.StorageKeys {
+				cfg.Storage[key] = volume
+			}
+			cfg.Storage["hot"] = hot
+		}
+	}
+
+	t.Run("a missing parent fails, naming its key", func(t *testing.T) {
+		typo := filepath.Join(volume, "typo")
+		res := Run(testConfig(withHotParent(typo)), t.TempDir(), "", okDeps())
+		if len(res.Failures) != 1 {
+			t.Fatalf("failures = %q, want exactly one", res.Failures)
+		}
+		has(t, res.Failures, "storage.hot parent "+typo+" is not a directory")
+	})
+
+	t.Run("a parent that is not a mount point warns", func(t *testing.T) {
+		hot := t.TempDir()
+		var probed []string
+		d := okDeps()
+		d.Mountpoint = func(dir string) error {
+			probed = append(probed, dir)
+			if dir == volume {
+				return os.ErrNotExist
+			}
+			return nil
+		}
+		res := Run(testConfig(withHotParent(hot)), t.TempDir(), "", d)
+		if len(res.Failures) != 0 || len(res.Warnings) != 1 {
+			t.Fatalf("failures = %q, warnings = %q; want one warning", res.Failures, res.Warnings)
+		}
+		has(t, res.Warnings, "storage.catalog parent "+volume+" is not a mount point")
+		if want := []string{volume, hot}; !slices.Equal(probed, want) {
+			t.Errorf("mount points probed = %q, want %q", probed, want)
 		}
 	})
 }

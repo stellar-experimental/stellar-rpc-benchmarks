@@ -195,6 +195,22 @@ func TestMetadataGoMemLimit(t *testing.T) {
 	}
 }
 
+// TestMetadataStorage checks that campaign.storage records the [storage]
+// table when the config has one and is absent otherwise.
+func TestMetadataStorage(t *testing.T) {
+	in := goldenInput(t)
+	if got := marshal(t, in); strings.Contains(got, `"storage"`) {
+		t.Errorf("manifest records storage without a [storage] table:\n%s", got)
+	}
+	in.Cfg.Storage = map[string]string{"ledgers": "/mnt/query", "catalog": "/mnt/small"}
+	if got := marshal(t, in); !strings.Contains(got, `"storage": {
+      "catalog": "/mnt/small",
+      "ledgers": "/mnt/query"
+    }`) {
+		t.Errorf("manifest lacks campaign.storage:\n%s", got)
+	}
+}
+
 // TestMetadataHardwareOmitted checks that an unavailable fact is absent rather
 // than "" or 0 — the with_entries filter bash's jq applied.
 func TestMetadataHardwareOmitted(t *testing.T) {

@@ -509,6 +509,29 @@ chunks = [4, 5]
 		}
 	})
 
+	t.Run("StorageOnACommitWithoutStorageConfig", func(t *testing.T) {
+		cfg := filepath.Join(work, "storage-cfg", "e2e-campaign.toml")
+		mkdirAll(t, filepath.Dir(cfg))
+		writeFile(t, cfg, withStorage(readFile(t, cfgPath), filepath.Join(work, "volume")))
+		sc := newScenario(t, bin, filepath.Join(work, "nostorage"), cfg)
+		code, out := sc.run(t, "run", sc.cfg, "--no-preflight")
+		if code == 0 {
+			t.Fatalf("exit code = 0, want a refusal; output:\n%s", out)
+		}
+		want := "which ref 'feature/full-history' (" + stubCommit + ") does not have"
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+		// It fails before the build: no binary, no bundle.
+		mustNotExist(t, filepath.Join(sc.root, "bin", "stellar-rpc-"+stubSha8))
+		mustNotExist(t, filepath.Join(sc.root, "results"))
+
+		code, out = sc.run(t, "plan", sc.cfg)
+		if code != 0 || !strings.Contains(out, want) {
+			t.Errorf("plan: exit code = %d, want 0 with a note; output:\n%s", code, out)
+		}
+	})
+
 	t.Run("ConverterOverBundle", func(t *testing.T) {
 		if happyBundle == "" {
 			t.Skip("HappyPath produced no bundle to convert")

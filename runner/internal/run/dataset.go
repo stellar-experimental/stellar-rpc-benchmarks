@@ -132,9 +132,6 @@ func prepareDataset(s plan.Step, opts Options) error {
 // deliberately keeps — is a property of the kind, so the plan owns the list and
 // a dry run prints exactly the wipes the run performs.
 func preClean(s plan.Step, out io.Writer) error {
-	if len(s.PreClean) == 0 {
-		return nil
-	}
 	return removeAll(out, s.PreClean...)
 }
 

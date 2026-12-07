@@ -101,6 +101,9 @@ type campaignMetadata struct {
 	Resumed bool `json:"resumed,omitempty"`
 	// GoMemLimit is the Go memory limit of the newest session's bench processes.
 	GoMemLimit *memlimit.Resolved `json:"gomemlimit,omitempty"`
+	// Storage is the config's [storage] table, each store's parent directory;
+	// absent when every leg's dataset was one directory under BENCH_ROOT.
+	Storage map[string]string `json:"storage,omitempty"`
 }
 
 type datasetMetadata struct {
@@ -151,6 +154,7 @@ func marshalMetadata(in MetadataInput) ([]byte, error) {
 			HotNumLedgers:     cfg.HotNumLedgers,
 			Resumed:           in.Resumed,
 			GoMemLimit:        in.GoMemLimit,
+			Storage:           cfg.Storage,
 		},
 		Datasets:   make([]datasetMetadata, 0, len(cfg.Datasets)),
 		Hardware:   in.Hardware,
