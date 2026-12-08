@@ -958,6 +958,58 @@
           "p99_ns": 107218732
         }
       ]
+    },
+    {
+      "id": "full-8x-ebs-b239b8ef-20261207T182820Z",
+      "name": "full-8x-ebs",
+      "date": "2026-12-07",
+      "kind": "synthetic",
+      "path": "runs/full-8x-ebs-b239b8ef-20261207T182820Z.json",
+      "phase": "3b",
+      "machine": "c6id.8xlarge",
+      "hostname": "ip-172-31-42-153",
+      "commit": "b239b8efd5d91222e3f4923633ecbb8e7c6130b9",
+      "branch": "HEAD",
+      "ingest_p99": [
+        {
+          "unit": "sac-9000-c1",
+          "p99_ns": 60072827
+        },
+        {
+          "unit": "custom_token-5400-c1",
+          "p99_ns": 39422362
+        },
+        {
+          "unit": "soroswap-2700-c1",
+          "p99_ns": 38402530
+        }
+      ]
+    },
+    {
+      "id": "full-8x-nvme-b239b8ef-20261207T182837Z",
+      "name": "full-8x-nvme",
+      "date": "2026-12-07",
+      "kind": "synthetic",
+      "path": "runs/full-8x-nvme-b239b8ef-20261207T182837Z.json",
+      "phase": "3b",
+      "machine": "c6id.8xlarge",
+      "hostname": "ip-172-31-45-194",
+      "commit": "b239b8efd5d91222e3f4923633ecbb8e7c6130b9",
+      "branch": "HEAD",
+      "ingest_p99": [
+        {
+          "unit": "sac-9000-c1",
+          "p99_ns": 57967175
+        },
+        {
+          "unit": "custom_token-5400-c1",
+          "p99_ns": 36206152
+        },
+        {
+          "unit": "soroswap-2700-c1",
+          "p99_ns": 33506864
+        }
+      ]
     }
   ]
 }
